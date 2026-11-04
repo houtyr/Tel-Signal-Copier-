@@ -52,11 +52,12 @@ class TradeLockerBroker(Broker):
         log.warning("[%s] TradeLocker rate limit hit - pausing reads for %.0fs", self.name, QUIET_SEC)
         return RuntimeError(f"TradeLocker rate limit (429 Too Many Requests) - slowing down for {QUIET_SEC:.0f}s")
 
-    def _read(self, key: str, fn, force: bool = False):
-        """Cached read. Serves the last good value while TradeLocker is rate-limiting us."""
+    def _read(self, key: str, fn, force: bool = False, fresh: bool = False):
+        """Cached read. Serves the last good value while TradeLocker is rate-limiting us - unless `fresh`:
+        then an outdated value (e.g. from before our latest orders) is never served, the 429 is raised instead."""
         now = time.time()
         hit = self._cache.get(key)
-        if hit and (now < self._quiet_until or now - hit[0] < (0.5 if force else REFRESH_SEC)):
+        if hit and (now - hit[0] < (0.5 if force else REFRESH_SEC) or (now < self._quiet_until and not fresh)):
             return hit[1]
         if now < self._quiet_until:
             raise RuntimeError("TradeLocker rate limit (429 Too Many Requests) - waiting before the next request")
@@ -66,7 +67,7 @@ class TradeLockerBroker(Broker):
             if not is_rate_limit(e):
                 raise
             err = self._rate_limited()
-            if hit:
+            if hit and not fresh:
                 return hit[1]
             raise err from None
         self._cache[key] = (time.time(), val)
@@ -88,8 +89,9 @@ class TradeLockerBroker(Broker):
         self._cache = {k: (0.0, v) for k, (_, v) in self._cache.items()}   # expire reads, keep them as fallback
         return out
 
-    def _orders(self, history: bool = False, force: bool = False):
-        return self._read("history" if history else "orders", lambda: self.tl.get_all_orders(history=history), force)
+    def _orders(self, history: bool = False, force: bool = False, fresh: bool = False):
+        return self._read("history" if history else "orders", lambda: self.tl.get_all_orders(history=history),
+                          force, fresh)
 
     def connect(self) -> None:
         if TLAPI is None:
@@ -191,16 +193,17 @@ class TradeLockerBroker(Broker):
             raise RuntimeError(f"[{self.name}] create_order rejected for {symbol} {side} {volume}")
         return int(order_id)
 
-    def _positions_df(self, force: bool = False):
-        return self._read("positions", self.tl.get_all_positions, force)
+    def _positions_df(self, force: bool = False, fresh: bool = False):
+        return self._read("positions", self.tl.get_all_positions, force, fresh)
 
     def positions(self) -> list[Position]:
+        """Only the copier's own positions (tagged with our strategy id) - manual trades are left alone."""
         df = self._positions_df()
         out = []
         if df is None or df.empty:
             return out
         for _, r in df.iterrows():
-            if "strategyId" in df.columns and str(r.get("strategyId") or "") not in ("", self.strategy_id):
+            if "strategyId" in df.columns and r.get("strategyId") != self.strategy_id:
                 continue
             iid = int(r["tradableInstrumentId"])
             out.append(Position(int(r["id"]), self._names.get(iid, str(iid)), str(r["side"]),
@@ -260,23 +263,26 @@ class TradeLockerBroker(Broker):
         return None
 
     def leg_states(self, refs: list[int]) -> dict:
-        """Batched is_pending/resolve: one read each of pending orders, order history and positions."""
-        pend = self._orders()
+        """Batched is_pending/resolve: one fresh read each of pending orders, order history and positions.
+        Never answers from a cached snapshot taken before the orders existed - that made new limits look
+        closed during rate limiting, and they were then never managed. An order found nowhere is "unknown"."""
+        pend = self._orders(fresh=True)
         pend_ids = set(pend["id"].astype(int)) if pend is not None and not pend.empty else set()
         out = {r: "pending" for r in refs if int(r) in pend_ids}
         todo = [r for r in refs if r not in out]
         if todo:
-            hist = self._orders(history=True)
-            df = self._positions_df()
+            hist = self._orders(history=True, fresh=True)
+            df = self._positions_df(fresh=True)
             open_ids = set(df["id"].astype(int)) if df is not None and not df.empty else set()
-            pid_of = {}
+            pid_of, seen = {}, set()
             if hist is not None and not hist.empty:
                 for oid, pid in zip(hist["id"].astype(int), hist["positionId"]):
+                    seen.add(int(oid))
                     if pid == pid and pid:  # not NaN / 0
                         pid_of[int(oid)] = int(pid)
             for r in todo:
                 pid = pid_of.get(int(r))
-                out[r] = pid if pid in open_ids else None
+                out[r] = pid if pid in open_ids else None if int(r) in seen else "unknown"
         return out
 
     def modify(self, ticket, sl=None, tp=None) -> bool:

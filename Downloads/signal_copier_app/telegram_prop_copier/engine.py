@@ -26,6 +26,8 @@ from mirror import MirrorMixin
 ROOT = Path(__file__).parent
 log = logging.getLogger("engine")
 MANAGE_SEC = 5          # how often open signals are checked for breakeven / trailing / stale limits
+UNKNOWN_GIVE_UP_SEC = 600   # an order the broker lists nowhere for this long is treated as gone
+DUPLICATE_SEC = 1800    # the same signal reposted by a channel within this window is not opened twice
 current_msg: contextvars.ContextVar[int | None] = contextvars.ContextVar("current_msg", default=None)
 current_notes: contextvars.ContextVar[list | None] = contextvars.ContextVar("current_notes", default=None)
 
@@ -157,6 +159,7 @@ class Engine(MirrorMixin):
         for k in ("signals", "daily", "links", "mirror"):
             self.state.setdefault(k, {})
         self._tasks: list[asyncio.Task] = []
+        self._opening: dict[tuple, tuple[str, float]] = {}    # signal fingerprint -> (key, time), incl. in flight
         self.ai = Interpreter(settings)
 
     def save_state(self):
@@ -387,6 +390,15 @@ class Engine(MirrorMixin):
             states = await acc.call("leg_states", todo) if todo else {}
             for r in todo:
                 L, s = legs.setdefault(str(r), {"s": "new", "miss": 0}), states.get(r)
+                if s == "unknown":
+                    # the broker doesn't list the order anywhere yet - wait for real evidence before giving up on it
+                    L.setdefault("lost", now)
+                    if now - L["lost"] > UNKNOWN_GIVE_UP_SEC:
+                        L["s"], changed = "closed", True
+                        self.note("warn", acc.name, f"lost track of order {r} of the {rec['side'].upper()} "
+                                                    f"{rec['symbol']} signal - check it on the broker")
+                    continue
+                L.pop("lost", None)
                 if s == "pending":
                     L["s"] = "pending"
                 elif s:
@@ -683,8 +695,33 @@ class Engine(MirrorMixin):
         return mine[-1:], f"not a reply - applied to the latest {s['side'].upper()} {s['symbol']} signal ({_ago(s['ts'])})"
 
     # ---------- opening ----------
+    @staticmethod
+    def _fingerprint(chat_id: int, sig) -> tuple:
+        get = sig.get if isinstance(sig, dict) else lambda k: getattr(sig, k, None)
+        return chat_id, get("symbol"), get("side"), get("sl"), tuple(get("layers") or [get("entry")])
+
+    def _duplicate_of(self, chat_id: int, key: str, sig: Signal) -> str | None:
+        """A signal this channel already posted (same symbol, side, entries and SL) within DUPLICATE_SEC."""
+        fp, now = self._fingerprint(chat_id, sig), time.time()
+        self._opening = {f: v for f, v in self._opening.items() if now - v[1] < DUPLICATE_SEC}
+        hit = self._opening.get(fp)
+        if hit and hit[0] != key and now - hit[1] < DUPLICATE_SEC:
+            return hit[0]
+        for k, r in self.state["signals"].items():
+            if k != key and now - r["ts"] < DUPLICATE_SEC and self._fingerprint(r.get("chat_id"), r) == fp:
+                return k
+        self._opening[fp] = (key, now)
+        return None
+
     async def open_signal(self, chat_id: int, key: str, sig: Signal, text: str = ""):
         if key in self.state["signals"]:
+            return
+        dup = self._duplicate_of(chat_id, key, sig)
+        if dup:
+            self.state["links"][key] = dup        # replies to the repost manage the original trade
+            self.save_state()
+            self.note("info", None, f"same {sig.side.upper()} {sig.symbol} signal as message {dup.split(':')[-1]} "
+                                    f"- already copied, not opening it twice")
             return
         targets = []
         for a in self.accounts.values():
@@ -697,6 +734,7 @@ class Engine(MirrorMixin):
                 continue
             targets.append(a)
         if not targets:
+            self._opening.pop(self._fingerprint(chat_id, sig), None)
             self.note("warn", None, "no connected account is set to copy this channel")
             return
         record = {**asdict(sig), "ts": time.time(), "chat_id": chat_id, "text": text[:600], "legs": {}, "leg_layer": {},
@@ -710,6 +748,8 @@ class Engine(MirrorMixin):
         if record["legs"]:
             self.state["signals"][key] = record
             self.save_state()
+        else:
+            self._opening.pop(self._fingerprint(chat_id, sig), None)    # nothing opened - a repost may try again
 
     async def add_entries(self, chat_id: int, msg_id: int, reply_to: int | None, sig: Signal) -> str | None:
         """'Add more sell 4177//4183, same target, update SL 4193' - extra entries on the replied signal."""
