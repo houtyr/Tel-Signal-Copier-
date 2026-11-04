@@ -179,7 +179,8 @@ function renderTop() {
       <span class="dot ${copying ? 'good pulse' : 'serious'}"></span>${copying ? 'Copying on' : 'Copying paused'}</button>
     <button class="pill ${live ? 'live' : 'dry'}" data-act="toggle-dry" title="Switch between dry run and live trading">
       <span class="dot ${live ? 'critical' : 'warning'}"></span>${live ? 'LIVE trading' : 'Dry run'}</button>
-    <button class="btn danger sm" data-act="flatten-all" title="Close every copier position on every account">Close everything</button>`;
+    <button class="btn danger sm" data-act="flatten-all" title="Close every copier position on every account">Close everything</button>
+    <button class="theme-btn" data-act="theme" title="Theme: ${{ system: 'match system', light: 'light', dark: 'dark' }[store.get('theme', 'system')]} (click to change)" aria-label="Change theme">${{ system: '◐', light: '☀', dark: '☾' }[store.get('theme', 'system')]}</button>`;
 }
 
 function renderBanner() {
@@ -210,7 +211,7 @@ function renderOverview(main) {
         <div class="card-b"><div class="chart" id="chart"></div></div>
       </section>
       <section>
-        <div class="row" style="margin:4px 0 10px"><h2>Accounts</h2><span class="grow"></span><button class="btn sm" data-act="add-account">+ Add account</button></div>
+        <div class="section-h"><h2>Accounts</h2><span class="grow"></span><button class="btn sm" data-act="add-account">+ Add account</button></div>
         <div class="acc-grid" id="accGrid"></div>
       </section>
       <section class="card">
@@ -238,13 +239,15 @@ function renderKpis() {
   const sig = accs.reduce((t, a) => t + (a.signals_today || 0), 0);
   const msgsToday = S.messages.filter(m => m.kind === 'signal' && Date.now() / 1000 - m.ts < 86400).length;
   const conn = accs.filter(a => a.status === 'connected').length;
+  const tone = v => v > 0.004 ? 'up' : v < -0.004 ? 'down' : '';
+  const openPnl = sum('open_pnl'), bad = accs.some(a => a.status === 'error' || a.halted);
   el.innerHTML = [
-    ['Total equity', fmtMoney(sum('equity'), cur), `${live.length} account${live.length === 1 ? '' : 's'} reporting`],
-    ["Today's P&L", pnl(today, cur), startEq ? `${today >= 0 ? '+' : '−'}${pctTxt(Math.abs(today / startEq * 100))} of day-start equity` : ''],
-    ['Open P&L', pnl(sum('open_pnl'), cur), `${npos} open position${npos === 1 ? '' : 's'}`],
-    ['Signals copied today', sig, `${msgsToday} signal${msgsToday === 1 ? '' : 's'} received (24h)`],
-    ['Accounts connected', `${conn} / ${accs.length}`, accs.some(a => a.status === 'error') ? '<span class="down">● some need attention</span>' : 'all healthy'],
-  ].map(([l, v, s]) => `<div class="card kpi"><div class="label">${l}</div><div class="value">${v}</div><div class="sub">${s}</div></div>`).join('');
+    ['Total equity', fmtMoney(sum('equity'), cur), `${live.length} account${live.length === 1 ? '' : 's'} reporting`, 'accent'],
+    ["Today's P&L", pnl(today, cur), startEq ? `${today >= 0 ? '+' : '−'}${pctTxt(Math.abs(today / startEq * 100))} of day-start equity` : '', tone(today)],
+    ['Open P&L', pnl(openPnl, cur), `${npos} open position${npos === 1 ? '' : 's'}`, tone(openPnl)],
+    ['Signals copied today', sig, `${msgsToday} signal${msgsToday === 1 ? '' : 's'} received (24h)`, ''],
+    ['Accounts connected', `${conn} / ${accs.length}`, bad ? '<span class="down">● some need attention</span>' : 'all healthy', bad ? 'warn' : 'up'],
+  ].map(([l, v, s, t]) => `<div class="card kpi" data-tone="${t}"><div class="label">${l}</div><div class="value">${v}</div><div class="sub">${s}</div></div>`).join('');
 }
 
 function statusInfo(a) {
@@ -273,7 +276,7 @@ function renderAccCards() {
     const a = S.accounts[n];
     const [dot, label] = statusInfo(a);
     const cur = a.currency || 'USD';
-    return `<div class="card acc">
+    return `<div class="card acc" style="--acc:${colorVar(n)}">
       <div class="acc-top"><span class="swatch" style="background:${colorVar(n)}"></span><span class="acc-name" title="${esc(n)}">${esc(n)}</span>
         <span class="badge">${PLATFORM[a.platform] || a.platform}</span></div>
       <div class="row" style="font-size:12.5px;gap:12px"><span class="row" style="gap:6px"><span class="dot ${dot}"></span>${label}</span>
@@ -317,7 +320,7 @@ function renderPositions() {
   el.innerHTML = `<table><thead><tr><th>Account</th><th>Symbol</th><th>Side</th><th class="r">Lots</th><th class="r">Open</th><th class="r">Current</th>
     <th class="r">SL</th><th class="r">TP</th><th class="r">P&L</th><th></th></tr></thead><tbody>${rows.map(p => `
     <tr><td><span class="row" style="gap:6px;flex-wrap:nowrap"><span class="swatch" style="background:${colorVar(p.account)}"></span>${esc(p.account)}</span></td>
-      <td><b>${esc(p.symbol)}</b></td><td class="side-${p.side}">${p.side === 'buy' ? '▲ BUY' : '▼ SELL'}</td>
+      <td><b>${esc(p.symbol)}</b></td><td><span class="side-tag ${p.side}">${p.side === 'buy' ? '▲ BUY' : '▼ SELL'}</span></td>
       <td class="r">${p.volume.toFixed(2)}</td><td class="r">${px(p.open_price)}</td><td class="r">${p.price ? px(p.price) : '—'}</td>
       <td class="r">${px(p.sl)}</td><td class="r">${px(p.tp)}</td><td class="r">${pnl(p.profit, p.cur)}</td>
       <td class="r">${S.accounts[p.account]?.platform === 'paper' ? `<button class="icon-btn" title="Edit SL/TP (paper)" data-act="paper-modify" data-name="${esc(p.account)}" data-ticket="${p.ticket}" data-sl="${p.sl ?? ''}" data-tp="${p.tp ?? ''}">✎</button>` : ''}<button class="icon-btn" title="Close this position" aria-label="Close position" data-act="close-pos" data-name="${esc(p.account)}" data-ticket="${p.ticket}">✕</button></td></tr>`).join('')}
@@ -368,7 +371,7 @@ function renderFeed(sel, filter = null, emptyText = '') {
   }
   const scroll = el.scrollTop;
   el.innerHTML = list.map(m => `
-    <div class="msg ${m.kind === 'none' ? 'ignored' : ''}" data-msg="${m.id}">
+    <div class="msg k-${esc(m.kind)} ${m.kind === 'none' ? 'ignored' : ''}" data-msg="${m.id}">
       <div class="msg-h"><span class="kind ${m.kind}">${m.kind === 'none' ? 'IGNORED' : m.kind === 'mirror' ? 'MIRROR' : m.kind === 'ai' ? 'AI' : m.kind.toUpperCase()}</span>
         <span class="chan" title="${esc(m.chat_title)}">${esc(m.chat_title || m.chat_id)}</span><span class="grow"></span>
         ${m.status === 'processing' ? '<span>processing…</span>' : m.status === 'thinking' ? '<span>AI reading…</span>' : ''}
@@ -944,12 +947,12 @@ function renderActivityTables() {
   const ev = S.events.filter(e => (!S.actAccount || e.account === S.actAccount) && (!S.actLevel || e.level === S.actLevel)).slice(0, 300);
   const eb = $('#evBody');
   if (eb) eb.innerHTML = ev.length ? ev.map(e => { const [ic, c, l] = lv[e.level] || lv.info;
-    return `<tr><td class="muted">${dateTimeStr(e.ts)}</td><td><span class="row" style="gap:6px;flex-wrap:nowrap"><span class="dot ${c}"></span>${ic} ${l}</span></td>
+    return `<tr><td class="muted">${dateTimeStr(e.ts)}</td><td><span class="lvl ${c}"><span class="dot ${c}"></span>${l}</span></td>
       <td>${esc(e.account || '—')}</td><td style="white-space:normal">${esc(e.text)}</td></tr>`; }).join('') : '<tr><td colspan="4" class="empty">Nothing yet</td></tr>';
   const tb = $('#trBody');
   const tr = S.trades.filter(t => !S.actAccount || t.account === S.actAccount);
   if (tb) tb.innerHTML = tr.length ? tr.map(t => `<tr><td class="muted">${dateTimeStr(t.ts)}</td><td>${esc(t.account)}</td><td>${esc(t.action.replace('_', ' '))}</td>
-      <td><b>${esc(t.symbol)}</b></td><td class="side-${t.side}">${esc((t.side || '').toUpperCase())}</td><td class="r">${t.volume != null ? (+t.volume).toFixed(2) : '—'}</td>
+      <td><b>${esc(t.symbol)}</b></td><td>${t.side ? `<span class="side-tag ${esc(t.side)}">${esc(t.side.toUpperCase())}</span>` : ''}</td><td class="r">${t.volume != null ? (+t.volume).toFixed(2) : '—'}</td>
       <td class="r">${t.ticket ?? ''}</td><td class="muted">${esc(t.detail || '')}</td></tr>`).join('') : '<tr><td colspan="8" class="empty">No trades yet</td></tr>';
 }
 
@@ -1037,7 +1040,7 @@ function renderSettings(main) {
     await api('/api/ai', { body: { ...f, auto_manage: f.min_confidence <= 1 } }); toast('AI settings saved');
     const st = await api('/api/state'); S.settings = st.settings;
   });
-  $('#themeSel').addEventListener('change', e => { store.set('theme', e.target.value); applyTheme(); renderChart(); });
+  $('#themeSel').addEventListener('change', e => { store.set('theme', e.target.value); applyTheme(); renderTop(); renderChart(); });
   $('#setForm').addEventListener('submit', async e => {
     e.preventDefault();
     const f = collectForm(e.target);
@@ -1067,6 +1070,13 @@ document.addEventListener('click', async e => {
   try {
     switch (act) {
       case 'tab': setTab(b.dataset.tab); break;
+      case 'theme': {
+        const order = ['system', 'light', 'dark'];
+        store.set('theme', order[(order.indexOf(store.get('theme', 'system')) + 1) % 3]);
+        applyTheme(); renderTop(); renderChart();
+        if ($('#themeSel')) $('#themeSel').value = store.get('theme', 'system');
+        break;
+      }
       case 'range': S.range = +b.dataset.h; store.set('range', S.range); $$('#rangeSeg button').forEach(x => x.classList.toggle('on', x === b)); await loadEquity(); renderChart(); break;
       case 'toggle-copy': {
         const on = !S.settings.copying_enabled;
