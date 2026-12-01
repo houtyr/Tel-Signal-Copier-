@@ -16,6 +16,7 @@ from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from auth import Auth
 from engine import Bus, Engine
 from settings import Settings
 from signal_parser import parse
@@ -31,6 +32,7 @@ store = Store(ROOT / "copier.db")
 bus = Bus()
 engine = Engine(settings, store, bus)
 telegram = TelegramManager(settings, engine, bus)
+auth = Auth(settings)
 TEST_CHAT_ID = 0
 
 
@@ -136,6 +138,20 @@ async def account_action(name: str, action: str, body: dict = Body(default={})):
         await guarded(engine.close_all(name))
     elif action == "close":
         await guarded(engine.close_position(name, int(body["ticket"]), body.get("volume")))
+    elif action == "tune":
+        # quick size changes from the dashboard - take effect on the next trade, no reconnect
+        field, value = body.get("field"), body.get("value")
+        if field not in ("risk_multiplier", "mirror_value"):
+            raise HTTPException(400, "only the risk multiplier and the copy size can be changed here")
+        if value is not None and not (isinstance(value, (int, float)) and 0 < float(value) <= 100):
+            raise HTTPException(400, "use a number above 0 (and at most 100), or leave it blank for the default")
+        patch = {field: value}
+        if field == "mirror_value" and body.get("sizing") in ("multiplier",):
+            patch["mirror_sizing"] = body["sizing"]
+        settings.upsert_account({**settings.account(name), **patch}, name)
+        what = "risk multiplier for Telegram signals" if field == "risk_multiplier" else "copy size"
+        engine.note("info", name, f"{what} set to {value if value is not None else 'the default'}")
+        _emit_link_change(name)
     elif action == "mirror":
         a = settings.account(name)
         settings.upsert_account({**a, "mirror_enabled": bool(body.get("enabled"))}, name)
@@ -323,10 +339,25 @@ async def test_message(body: dict = Body(...)):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="127.0.0.1 = this computer only (default). 0.0.0.0 = reachable from other machines - needs a password")
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--set-password", action="store_true", help="set the dashboard login password and exit")
     args = ap.parse_args()
+    if args.set_password:
+        import getpass
+        pw = getpass.getpass("New dashboard password (12+ characters): ")
+        if len(pw) < 12 or pw != getpass.getpass("Again: "):
+            sys.exit("Not set - passwords must match and be at least 12 characters.")
+        auth.set_password(pw)
+        print("Password set. Everyone is logged out; log in again at /login.")
+        return
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not auth.enabled:
+        sys.exit(f"Refusing to listen on {args.host} without a password - anyone who can reach this machine could trade "
+                 f"your accounts. Run `python app.py --set-password` first.")
     if not args.no_browser:
         import threading
         threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{args.port}")).start()
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+    uvicorn.run(auth.middleware(app), host=args.host, port=args.port, log_level="warning",
+                proxy_headers=True, forwarded_allow_ips="127.0.0.1")
 

@@ -121,7 +121,10 @@ def _parse_signal(t: str, raw: str, aliases) -> Optional[Signal]:
     entry, entry_range, layers = None, None, []
     after_side = t[side_m.end():]
     rng = re.search(r"(?:@|ENTRY|PRICE|AT|ZONE)?\s*[:=]?\s*" + NUM + r"\s*(?:-|//?|TO|AND)\s*" + NUM, after_side)
-    single = re.search(r"(?:@|ENTRY|PRICE|AT)\s*[:=]?\s*" + NUM, t) or re.match(r"\s*" + NUM, after_side)
+    # "@" on a TP/SL line ("TP1 @ 4174") is that level, not the entry
+    single = next((m for m in re.finditer(r"(?:@|ENTRY|PRICE|AT)\s*[:=]?\s*" + NUM, t)
+                   if not re.search(r"\b(?:TP|T/P|TAKE\s?PROFIT|TARGET|SL|S/L|STOP\s?LOSS|STOPLOSS)\d*\b",
+                                    t[: m.start()].rsplit("\n", 1)[-1])), None) or re.match(r"\s*" + NUM, after_side)
     if rng and not re.search(r"\b(SL|TP)\b", after_side[: rng.start()]):
         a, b = float(rng.group(1)), float(rng.group(2))
         entry_range = (min(a, b), max(a, b))

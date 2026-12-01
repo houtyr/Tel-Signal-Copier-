@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 
-SECRET_KEYS = {"password", "api_hash"}
+SECRET_KEYS = {"password", "api_hash", "api_key", "sec"}
 MASK = "••••••••"
 
 DEFAULTS = {
@@ -48,6 +48,8 @@ DEFAULTS = {
 ACCOUNT_FIELDS = {
     "mt5": ["login", "password", "server", "terminal_path", "symbol_suffix", "magic", "max_slippage_points"],
     "tradelocker": ["environment", "email", "password", "server", "acc_num", "symbol_suffix"],
+    "tradovate": ["environment_tv", "username", "password", "cid", "sec", "account", "max_contracts", "price_source"],
+    "projectx": ["api_url", "username", "api_key", "account", "live_data", "max_contracts", "price_source"],
     "paper": ["starting_balance"],
 }
 
@@ -187,4 +189,5 @@ class Settings:
         if d["ai"].get("api_key"):
             d["ai"]["api_key"] = MASK
         d["account_fields"] = ACCOUNT_FIELDS
+        d["auth_enabled"] = bool(os.environ.get("COPIER_PASSWORD") or d.pop("web", {}).get("password_hash"))
         return d

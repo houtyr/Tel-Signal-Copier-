@@ -11,7 +11,7 @@ import multiprocessing as mp
 import time
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,6 +28,7 @@ log = logging.getLogger("engine")
 MANAGE_SEC = 5          # how often open signals are checked for breakeven / trailing / stale limits
 UNKNOWN_GIVE_UP_SEC = 600   # an order the broker lists nowhere for this long is treated as gone
 DUPLICATE_SEC = 1800    # the same signal reposted by a channel within this window is not opened twice
+FUTURES = {"tradovate", "projectx"}
 current_msg: contextvars.ContextVar[int | None] = contextvars.ContextVar("current_msg", default=None)
 current_notes: contextvars.ContextVar[list | None] = contextvars.ContextVar("current_notes", default=None)
 
@@ -160,6 +161,7 @@ class Engine(MirrorMixin):
             self.state.setdefault(k, {})
         self._tasks: list[asyncio.Task] = []
         self._opening: dict[tuple, tuple[str, float]] = {}    # signal fingerprint -> (key, time), incl. in flight
+        self._offsets: dict[tuple, float] = {}     # (account, signal key) -> futures price offset used at entry
         self.ai = Interpreter(settings)
 
     def save_state(self):
@@ -430,7 +432,8 @@ class Engine(MirrorMixin):
             if (sym, buy) not in prices:            # the price a position would close at (bid for buys)
                 prices[(sym, buy)] = await acc.call("price", sym, "sell" if buy else "buy")
             px = prices[(sym, buy)]
-            tps = sorted((t for t in rec.get("tps") or [] if t), key=lambda t: t * d)
+            off = rec.get("off", {}).get(acc.name, 0.0)      # futures: signal levels -> this account's prices
+            tps = sorted((t + off for t in rec.get("tps") or [] if t), key=lambda t: t * d)
 
             if pending:
                 gate = rec.setdefault("gate", {})
@@ -447,12 +450,12 @@ class Engine(MirrorMixin):
                     await self._cancel_refs(acc, rec, pending, why)
                     changed = True
 
-            changed |= await self._protect(acc, key, rec, live, pos, px, tps, d)
+            changed |= await self._protect(acc, key, rec, live, pos, px, tps, d, off)
         if changed:
             self.save_state()
 
     async def _protect(self, acc: Account, key: str, rec: dict, live: list, pos: dict, px: float,
-                       tps: list[float], d: int) -> bool:
+                       tps: list[float], d: int, off: float = 0.0) -> bool:
         """Breakeven, then lock profit TP by TP, then trail - all measured from each position's own fill."""
         c, changed = acc.cfg, False
         be_on = c.get("breakeven_after_tp1", True)
@@ -463,8 +466,8 @@ class Engine(MirrorMixin):
             if not p or rec.get("sl") is None:
                 continue
             e = p.open_price
-            R = L.setdefault("R", abs(e - rec["sl"]))
-            L.setdefault("sl", rec["sl"])
+            R = L.setdefault("R", abs(e - (rec["sl"] + off)))
+            L.setdefault("sl", rec["sl"] + off)
             if R <= 0:
                 continue
             prog = (px - e) * d
@@ -745,6 +748,9 @@ class Engine(MirrorMixin):
                 self.note("error", a.name, f"failed to open: {res}")
             elif res and res[0]:
                 record["legs"][a.name], record["leg_layer"][a.name] = res
+                off = self._offsets.pop((a.name, key), 0.0)
+                if off:
+                    record.setdefault("off", {})[a.name] = off
         if record["legs"]:
             self.state["signals"][key] = record
             self.save_state()
@@ -782,6 +788,9 @@ class Engine(MirrorMixin):
                 continue
             try:
                 refs, layers = await self.open_on_account(a, full, key, risk_factor=factor, label="add-on")
+                off = self._offsets.pop((name, key), 0.0)
+                if off and refs:
+                    rec.setdefault("off", {}).setdefault(name, off)
                 rec["legs"][name] += refs
                 rec.setdefault("leg_layer", {}).setdefault(name, []).extend(l + base_layer for l in layers)
             except Exception as e:
@@ -789,6 +798,32 @@ class Engine(MirrorMixin):
         rec["layers"] = (rec.get("layers") or [rec.get("entry")]) + (full.layers or [full.entry])
         self.save_state()
         return None
+
+    async def _price_offset(self, a: Account, sig: Signal, sym: str, mkt: float) -> float | None:
+        """Futures trade at their own price (gold futures sit a few dollars above spot), but channels post spot
+        levels. On a futures account every level is shifted by (futures price - spot price), with spot read from
+        the account set as its price source. None = can't copy this signal here."""
+        c = a.cfg
+        if c.get("platform") not in FUTURES or sym.upper() == sig.symbol.upper():
+            return 0.0              # not futures, or the channel posts this contract's own prices
+        src = c.get("price_source")
+        ref = self.accounts.get(src) if src else None
+        if not ref or ref.status != "connected":
+            self.note("warn", a.name, f"skipped - {sig.symbol} signal prices are spot prices; set 'Prices from' on this "
+                                      f"futures account to a connected account that quotes {sig.symbol}"
+                                      + (f" ({src} isn't connected)" if src else ""))
+            return None
+        spot = await ref.call("price", ref.broker_symbol(sig.symbol), sig.side)
+        off = mkt - spot
+        self.note("info", a.name, f"{sym} is {off:+.5g} from {sig.symbol} on {src} - signal levels shifted by that")
+        return off
+
+    @staticmethod
+    def _shift(sig: Signal, off: float) -> Signal:
+        mv = lambda x: None if x is None else x + off
+        return replace(sig, entry=mv(sig.entry), sl=mv(sig.sl), tps=[t + off for t in sig.tps],
+                       layers=[x + off for x in sig.layers],
+                       entry_range=tuple(x + off for x in sig.entry_range) if sig.entry_range else None)
 
     def _entry_plan(self, a: Account, sig: Signal, mkt: float, sl: float | None) -> list[tuple[int, str, float | None]]:
         """Decide how to enter: list of (layer index, order type, price). Notes explain skipped layers."""
@@ -865,6 +900,12 @@ class Engine(MirrorMixin):
 
         spec = await a.call("spec", sym)
         mkt = await a.call("price", sym, sig.side)
+        off = await self._price_offset(a, sig, sym, mkt)
+        if off is None:
+            return [], []
+        if off:
+            sig = self._shift(sig, off)
+            self._offsets[(a.name, key)] = off
 
         sl = sig.sl
         if sl is None:
@@ -1020,6 +1061,9 @@ class Engine(MirrorMixin):
             if sl_target is None:
                 self.note("info", a.name, f"signal has no {cmd.ref.replace('_', ' ')} - using each position's own entry")
 
+        shift = rec.get("off", {}).get(a.name, 0.0)    # futures: the channel's levels -> this account's prices
+        if shift and sl_target is not None:
+            sl_target += shift
         layer_of = dict(zip(refs, rec.get("leg_layer", {}).get(a.name) or [0] * len(refs)))
         live, ref_of = {}, {}
         for r in refs:
@@ -1064,14 +1108,14 @@ class Engine(MirrorMixin):
             elif cmd.action in ("breakeven", "move_sl") and p:
                 if cmd.action == "breakeven" and sl_target is None:
                     # a hair into profit, so spread + commission don't turn "breakeven" into a small loss
-                    R = abs(p.open_price - rec["sl"]) if rec.get("sl") is not None else 0
+                    R = abs(p.open_price - (rec["sl"] + shift)) if rec.get("sl") is not None else 0
                     off = float(a.cfg.get("breakeven_offset", 0)) + float(a.cfg.get("be_lock_r") or 0) * R
                     new_sl = p.open_price + off if p.side == "buy" else p.open_price - off
                 else:
                     new_sl = sl_target
                 new_sl = await self._round_px(a, p.symbol, new_sl)
                 L = tracked.setdefault(str(ref_of[t]), {"s": "open", "t": t})
-                cur_sl = p.sl or L.get("sl") or rec.get("sl")
+                cur_sl = p.sl or L.get("sl") or (rec["sl"] + shift if rec.get("sl") is not None else None)
                 exit_px = await a.call("price", p.symbol, "sell" if p.side == "buy" else "buy")
                 # A stop on the wrong side of the market would be rejected (or fill instantly) - don't send it
                 if (p.side == "buy" and new_sl >= exit_px) or (p.side == "sell" and new_sl <= exit_px):
@@ -1088,15 +1132,16 @@ class Engine(MirrorMixin):
                 if cmd.action == "breakeven":
                     rec["be_done"][a.name] = True
             elif cmd.action == "move_tp":
-                await a.call("modify", t, tp=cmd.value)
+                await a.call("modify", t, tp=cmd.value + shift)
             self.store.add_trade(a.name, key, cmd.action, rec["symbol"], rec["side"], p.volume if p else None, t)
         if cmd.action == "breakeven":
             where = "breakeven" if sl_target is None else f"{sl_target:g} ({(cmd.ref or '').replace('_', ' ')})"
             label = f"moved SL to {where} on"
         else:
+            num = lambda x: x if x is None else f"{x:g}"
             label = {"close_all": "closed", "close_worst": "closed the worst-priced entries:",
                      "close_partial": f"closed {int((cmd.value or .5) * 100)}% of",
-                     "move_sl": f"moved SL to {sl_target} on", "move_tp": f"moved TP to {cmd.value} on"}[cmd.action]
+                     "move_sl": f"moved SL to {num(sl_target)} on", "move_tp": f"moved TP to {num(cmd.value)} on"}[cmd.action]
         done = len(targets) - skipped
         if done:
             self.note("ok", a.name, f"{'DRY RUN - would have ' if dry else ''}{label} {done} position(s)")

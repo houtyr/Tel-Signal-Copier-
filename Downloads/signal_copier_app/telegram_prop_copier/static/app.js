@@ -27,6 +27,7 @@ async function api(path, opts = {}) {
     headers: opts.body ? { 'content-type': 'application/json' } : {},
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
+  if (res.status === 401) { location.href = '/login'; throw new Error('not logged in'); }   // session expired
   let data = null;
   try { data = await res.json(); } catch { }
   if (!res.ok) { const msg = data?.detail || `Request failed (${res.status})`; toast(msg, true); throw new Error(msg); }
@@ -76,7 +77,8 @@ const S = {
   editing: null, dialogs: null, dialogFilter: '', replyTo: null, wsOk: false,
   actAccount: '', actLevel: '', testChat: 0,
 };
-const PLATFORM = { mt5: 'MT5', tradelocker: 'TradeLocker', paper: 'Paper' };
+const PLATFORM = { mt5: 'MT5', tradelocker: 'TradeLocker', tradovate: 'Tradovate', projectx: 'ProjectX', paper: 'Paper' };
+const FUTURES = new Set(['tradovate', 'projectx']);
 const accountOrder = () => (S.settings?.accounts || []).map(a => a.name);
 const colorIdx = name => accountOrder().indexOf(name);
 const colorVar = name => { const i = colorIdx(name); return i >= 0 && i < 8 ? `var(--s${i + 1})` : 'var(--muted)'; };
@@ -180,7 +182,8 @@ function renderTop() {
     <button class="pill ${live ? 'live' : 'dry'}" data-act="toggle-dry" title="Switch between dry run and live trading">
       <span class="dot ${live ? 'critical' : 'warning'}"></span>${live ? 'LIVE trading' : 'Dry run'}</button>
     <button class="btn danger sm" data-act="flatten-all" title="Close every copier position on every account">Close everything</button>
-    <button class="theme-btn" data-act="theme" title="Theme: ${{ system: 'match system', light: 'light', dark: 'dark' }[store.get('theme', 'system')]} (click to change)" aria-label="Change theme">${{ system: '◐', light: '☀', dark: '☾' }[store.get('theme', 'system')]}</button>`;
+    <button class="theme-btn" data-act="theme" title="Theme: ${{ system: 'match system', light: 'light', dark: 'dark' }[store.get('theme', 'system')]} (click to change)" aria-label="Change theme">${{ system: '◐', light: '☀', dark: '☾' }[store.get('theme', 'system')]}</button>
+    ${S.settings?.auth_enabled ? '<a class="theme-btn" href="/logout" title="Log out of the dashboard" aria-label="Log out">⏻</a>' : ''}`;
 }
 
 function renderBanner() {
@@ -555,7 +558,7 @@ function renderCopyBody() {
             return `<tr><td><span class="row" style="gap:6px;flex-wrap:nowrap"><span class="muted" aria-hidden="true">↳</span><span class="swatch" style="background:${colorVar(f.name)}"></span><b>${esc(f.name)}</b>
                 <span class="badge">${PLATFORM[f.platform]}</span></span></td>
               <td><span class="row" style="gap:6px;flex-wrap:nowrap"><span class="dot ${d2}"></span>${l2}</span></td>
-              <td>${esc(sizingText(f))}</td><td>${f.mirror_sl_tp === false ? '<span class="muted">not copied</span>' : 'copied'}</td>
+              <td style="white-space:nowrap">${multCell(f)}</td><td>${f.mirror_sl_tp === false ? '<span class="muted">not copied</span>' : 'copied'}</td>
               <td class="r">${fmtMoney(a.equity, a.currency)}</td><td class="r">${pnl(a.daily_pnl, a.currency)}</td>
               <td class="r">${linkInfo(src, f.name).copies ?? 0}</td>
               <td><label class="switch" title="Pause or resume copying from ${esc(src)}"><input type="checkbox" data-act="acc-mirror" data-name="${esc(f.name)}" ${f.mirror_enabled !== false ? 'checked' : ''}><span class="track"></span>${f.mirror_enabled === false ? 'Paused' : 'On'}</label></td>
@@ -565,6 +568,16 @@ function renderCopyBody() {
     }).join('');
   }
   renderFeed('#copyFeed', m => m.kind === 'mirror', 'No copied trades yet. When a source account opens, changes or closes a trade, it shows up here.');
+}
+
+// Inline size control on a follower row: the number its sizing mode uses (multiplier, fixed size or risk %)
+function multCell(f) {
+  const mode = f.mirror_sizing || 'equity_ratio', meta = SIZING[mode] || SIZING.equity_ratio;
+  const unit = mode === 'fixed' ? (FUTURES.has(f.platform) ? 'contracts' : 'lots') : mode === 'risk' ? '%' : '×';
+  const what = mode === 'same' ? 'Same exposure — type a multiplier to scale it' : `${meta[0]}: ${meta[2]}`;
+  return `<span class="muted" style="font-size:12px">${esc(meta[0])}</span>
+    <input class="mult" type="number" step="any" min="0" max="100" data-act="tune" data-field="mirror_value" data-name="${esc(f.name)}"
+      data-mode="${mode}" value="${mode === 'same' ? '' : f.mirror_value ?? ''}" placeholder="${mode === 'risk' ? '0.5' : '1'}" title="${esc(what)}" aria-label="Copy size for ${esc(f.name)}"> ${unit}`;
 }
 
 function linkModal({ source = '', follower = null, preselect = null } = {}) {
@@ -666,7 +679,9 @@ function renderAccountTableBody() {
     return `<tr><td><span class="row" style="gap:6px;flex-wrap:nowrap"><span class="swatch" style="background:${colorVar(n)}"></span><b>${esc(n)}</b></span></td>
       <td>${PLATFORM[cfg.platform]}</td><td><span class="row" style="gap:6px;flex-wrap:nowrap"><span class="dot ${dot}"></span>${label}</span></td>
       <td class="r">${fmtMoney(a.equity, a.currency)}</td><td class="r">${pnl(a.daily_pnl, a.currency)}</td>
-      <td class="r">${a.fixed_lot ? a.fixed_lot + ' lot' : pctTxt((a.risk_pct || 0) * (a.risk_multiplier || 1))}</td>
+      <td class="r" style="white-space:nowrap">${a.fixed_lot ? a.fixed_lot + ' lot' : `${pctTxt(a.risk_pct || 0)} ×
+        <input class="mult" type="number" step="0.1" min="0" max="100" data-act="tune" data-field="risk_multiplier" data-name="${esc(n)}"
+          value="${cfg.risk_multiplier ?? ''}" placeholder="1" title="Risk multiplier for Telegram signals on this account (e.g. 0.5 = half size, 2 = double)" aria-label="Risk multiplier for ${esc(n)}">`}</td>
       <td style="white-space:normal;max-width:240px">${cfg.copy_enabled === false ? '<span class="muted">Telegram off</span>' : channelNames(cfg.channels)}${cfg.mirror_from ? `<br><span class="muted">⇠ copies</span> <a href="#" data-act="tab" data-tab="copy">${esc(cfg.mirror_from)}</a>` : ''}</td>
       <td><label class="switch"><input type="checkbox" data-act="acc-copy" data-name="${esc(n)}" ${cfg.copy_enabled !== false ? 'checked' : ''}><span class="track"></span></label></td>
       <td class="r"><button class="btn sm" data-act="edit-account" data-name="${esc(n)}">Edit</button>
@@ -681,6 +696,15 @@ const FIELD_META = {
   max_slippage_points: ['Max slippage (points)', 'number'],
   environment: ['Environment', 'select', '', [['https://demo.tradelocker.com', 'Demo / challenge'], ['https://live.tradelocker.com', 'Live / funded']]],
   email: ['Email', 'text'], acc_num: ['Account # (if several)', 'number'], starting_balance: ['Starting balance', 'number'],
+  environment_tv: ['Environment', 'select', '', [['demo', 'Demo / evaluation'], ['live', 'Live / funded']]],
+  username: ['Username', 'text', 'Your platform login name (not the email)'],
+  cid: ['API CID', 'text', 'Tradovate → Settings → API Access → generate key'], sec: ['API secret', 'password', 'Stored on this computer only'],
+  api_url: ['API URL', 'text', 'TopstepX: https://api.topstepx.com — other ProjectX firms give their own'],
+  api_key: ['API key', 'password', 'TopstepX → Settings → API (needs the ProjectX API subscription)'],
+  account: ['Account (name or ID)', 'text', 'Leave blank if the login has only one account'],
+  live_data: ['Price data', 'select', '', [['false', 'Standard (evaluation / sim)'], ['true', 'Live data subscription']]],
+  max_contracts: ['Max contracts per order', 'number', 'Safety cap on any single order, e.g. 5'],
+  price_source: ['Prices from', 'account', 'Account that quotes the channel’s symbol (e.g. XAUUSD) — channel levels are shifted to the futures price'],
 };
 const SIZING = {
   equity_ratio: ['Scaled to account size', 'Multiplier', 'Lots × (this equity ÷ source equity) × multiplier. A 50K follower of a 100K source trades half.'],
@@ -718,8 +742,10 @@ function renderEditor() {
   const fields = S.settings.account_fields[a.platform] || [];
   const input = (k, meta) => {
     const [label, type, hint, opts] = meta; const v = a[k] ?? '';
-    const ctl = type === 'select'
-      ? `<select name="${k}">${opts.map(([val, l]) => `<option value="${esc(val)}" ${v === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`
+    const others = type === 'account' ? [['', 'None — channel posts futures prices'], ...S.settings.accounts.map(x => x.name)
+      .filter(n => n !== S.editing.original && n !== a.name).map(n => [n, n])] : null;
+    const ctl = type === 'select' || others
+      ? `<select name="${k}">${(others || opts).map(([val, l]) => `<option value="${esc(val)}" ${String(v) === String(val) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`
       : `<input name="${k}" type="${type}" value="${esc(v)}" ${type === 'number' ? 'step="any" data-type="number"' : ''} autocomplete="off">`;
     return `<label class="f">${label}${ctl}${hint ? `<span class="hint">${esc(hint)}</span>` : ''}</label>`;
   };
@@ -739,6 +765,10 @@ function renderEditor() {
       <fieldset><legend>Connection</legend><div class="form-grid">${fields.map(k => input(k, FIELD_META[k] || [k, 'text'])).join('')}</div>
         ${a.platform === 'mt5' ? '<p class="muted" style="font-size:12px;margin:10px 0 0">Log into this account in its MT5 terminal once and turn on <b>Algo Trading</b>. Windows only.</p>' : ''}
         ${a.platform === 'paper' ? '<p class="muted" style="font-size:12px;margin:10px 0 0">Simulated account with moving prices — safe for testing signals and settings.</p>' : ''}
+        ${FUTURES.has(a.platform) ? `<p class="muted" style="font-size:12px;margin:10px 0 0">Futures: sizes are whole contracts and each TP leg gets its own stop and target order.
+          Map signal symbols to a contract root below (e.g. <b>XAUUSD = MGC</b>) — the front month is picked automatically.
+          ${a.platform === 'tradovate' ? 'Needs Tradovate API access and a market-data subscription that allows API use.' : 'Needs the ProjectX API subscription on your login.'}
+          Test on a demo / evaluation account first.</p>` : ''}
       </fieldset>
       <fieldset><legend>Prop rules & sizing</legend><div class="form-grid">
         ${RISK_FIELDS.map(([k, l, h]) => `<label class="f">${l}<input name="${k}" type="number" step="any" data-type="number" value="${a[k] ?? ''}"
@@ -760,7 +790,7 @@ function renderEditor() {
           : `<p class="muted" style="margin:0;font-size:12.5px">No channels picked yet — this account will copy every monitored channel. Pick channels in the Telegram tab.</p>`}
       </fieldset>
       <div class="cols-2">
-        <label class="f">Symbol mapping<textarea name="symbol_map" data-type="map" placeholder="US30 = US30.cash&#10;NAS100 = US100.cash">${esc(mapText(a.symbol_map))}</textarea>
+        <label class="f">Symbol mapping<textarea name="symbol_map" data-type="map" placeholder="${FUTURES.has(a.platform) ? 'XAUUSD = MGC&#10;NAS100 = MNQ&#10;US30 = MYM' : 'US30 = US30.cash&#10;NAS100 = US100.cash'}">${esc(mapText(a.symbol_map))}</textarea>
           <span class="hint">Signal symbol = name on this account. Check your Market Watch.</span></label>
         ${a.platform === 'tradelocker' ? `<label class="f">Contract sizes<textarea name="contract_sizes" data-type="map" placeholder="XAUUSD = 100&#10;US30 = 1">${esc(mapText(a.contract_sizes))}</textarea>
           <span class="hint">Units per 1.0 lot from your firm's contract specs. Used for lot sizing.</span></label>` : '<div></div>'}
@@ -1197,6 +1227,14 @@ document.addEventListener('change', async e => {
     await api(`/api/accounts/${encodeURIComponent(t.dataset.name)}/mirror`, { body: { enabled: t.checked } }).catch(() => t.checked = !t.checked);
     const a = S.settings.accounts.find(x => x.name === t.dataset.name); if (a) a.mirror_enabled = t.checked;
     renderLive();
+  }
+  if (t.dataset.act === 'tune') {
+    const body = { field: t.dataset.field, value: t.value === '' ? null : Number(t.value) };
+    if (t.dataset.mode === 'same' && body.value != null) body.sizing = 'multiplier';   // a number on "same exposure" means scale it
+    try {
+      await api(`/api/accounts/${encodeURIComponent(t.dataset.name)}/tune`, { body });
+      toast(`${t.dataset.name}: ${t.dataset.field === 'risk_multiplier' ? 'risk multiplier' : 'copy size'} set to ${body.value ?? 'default'}`);
+    } catch (err) { /* api() already showed the error */ }
   }
   if (t.dataset.act === 'chan-toggle') {
     const chans = S.settings.channels.map(c => String(c.id) === t.dataset.id ? { ...c, enabled: t.checked } : c);

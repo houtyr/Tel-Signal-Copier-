@@ -16,6 +16,12 @@ def make_broker(platform: str, cfg: dict):
     if p == "tradelocker":
         from brokers.tradelocker_broker import TradeLockerBroker
         return TradeLockerBroker(cfg)
+    if p == "tradovate":
+        from brokers.tradovate_broker import TradovateBroker
+        return TradovateBroker(cfg)
+    if p == "projectx":
+        from brokers.projectx_broker import ProjectXBroker
+        return ProjectXBroker(cfg)
     if p == "paper":
         from brokers.paper_broker import PaperBroker
         return PaperBroker(cfg)

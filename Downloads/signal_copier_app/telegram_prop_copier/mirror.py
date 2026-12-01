@@ -1,12 +1,14 @@
-"""Account-to-account trade mirroring (any direction: MT5 <-> TradeLocker <-> Paper).
+"""Account-to-account trade mirroring (any direction: MT5 <-> TradeLocker <-> Tradovate <-> ProjectX <-> Paper).
 
 A follower account sets `mirror_from` to a source account. Every `mirror_poll_sec` the engine reads the
 source's open positions and repeats on each follower:
   new position     -> open the same direction, size scaled per the follower's sizing mode
   volume reduced   -> close the same fraction on the follower (partial close)
+  volume added     -> add the same share on the follower (futures report one net position per contract)
   SL / TP changed  -> modify the follower (if mirror_sl_tp is on)
   position gone    -> close the follower's copy
-Each follower still goes through its own prop guard (daily loss, drawdown, max positions)."""
+Each follower still goes through its own prop guard (daily loss, drawdown, max positions).
+Between spot and futures accounts (XAUUSD <-> MGC) SL/TP are shifted by the price difference of the two."""
 from __future__ import annotations
 
 import time
@@ -78,6 +80,11 @@ class MirrorMixin:
                 changed |= await self._mirror_open_all(src, t, rec, todo)
             if p.volume < rec["volume"] - 1e-9:
                 await self._mirror_partial(src, t, rec, p.volume)
+                rec["volume"] = p.volume
+                changed = True
+            elif p.volume > rec["volume"] + 1e-9 and rec["f"]:
+                # added to (futures and netting accounts report one growing position per symbol)
+                await self._mirror_add(src, t, rec, p.volume - rec["volume"])
                 rec["volume"] = p.volume
                 changed = True
             if (p.sl or None) != (rec["sl"] or None) or (p.tp or None) != (rec["tp"] or None):
@@ -172,17 +179,49 @@ class MirrorMixin:
         if vol <= 0:
             self.note("warn", fol, "skipped - size rounds below the minimum lot"); return
         copy_levels = fc.get("mirror_sl_tp", True)
-        sl, tp = (rec["sl"], rec["tp"]) if copy_levels else (None, None)
+        off = rec.setdefault("off", {}).setdefault(fol, await self._mirror_offset(src, fol, rec, sym))
+        sl, tp = (self._plus(rec["sl"], off), self._plus(rec["tp"], off)) if copy_levels else (None, None)
         if fc.get("require_sl", True) and not sl:
             self.note("warn", fol, "note: source trade has no stop loss - copy opened without one")
         if self.settings["dry_run"]:
             self.note("ok", fol, f"DRY RUN - would have opened {rec['side'].upper()} {sym} {vol:.2f} lots"); return
         ref = await fa.call("open", sym, rec["side"], vol, "market", None, sl, tp, f"mirror {src[:12]}")
-        rec["f"][fol] = [ref]
+        rec["f"][fol] = rec["f"].get(fol, []) + [ref]
         self.state["daily"][fol]["signals"] += 1
         self.store.add_trade(fol, f"mirror:{src}:{t}", "open", sym, rec["side"], vol, ref, f"mirror of {src} #{t}")
         self.note("ok", fol, f"opened {rec['side'].upper()} {sym} {vol:.2f} lots "
                              f"({SIZING_LABEL.get(fc.get('mirror_sizing') or 'equity_ratio', '')})")
+
+    @staticmethod
+    def _plus(x, off):
+        return None if x is None else x + off
+
+    async def _mirror_offset(self, src: str, fol: str, rec: dict, fsym: str) -> float:
+        """Spot <-> futures copies: the two instruments trade at different prices (gold futures sit above spot),
+        so SL/TP are shifted by the price difference. Same kind of account on both sides: no shift."""
+        from engine import FUTURES
+        kinds = {(self.settings.account(n) or {}).get("platform") in FUTURES for n in (src, fol)}
+        if len(kinds) < 2:
+            return 0.0
+        side = "sell" if rec["side"] == "buy" else "buy"
+        return await self.accounts[fol].call("price", fsym, side) - await self.accounts[src].call("price", rec["symbol"], side)
+
+    async def _mirror_add(self, src: str, t: str, rec: dict, added: float):
+        """The source added to its position: followers add the same share."""
+        followers = [f for f, refs in rec["f"].items() if refs]
+        if not followers:
+            return
+        mid, notes = self._mirror_msg(src, f"Added {added:g} to {rec['side'].upper()} {rec['symbol']} ({rec['volume']:g} → {rec['volume'] + added:g})",
+                                      {"event": "add", "symbol": rec["symbol"], "volume": added})
+        part = {**rec, "volume": added, "first_seen": time.time()}
+        for fol in followers:
+            try:
+                await self._mirror_open_one(src, t, part, fol, False)
+                rec["f"][fol] = part["f"][fol]
+                rec.setdefault("off", {}).update(part.get("off", {}))
+            except Exception as e:
+                self.note("error", fol, f"mirror add failed: {e}")
+        self._mirror_done(mid, notes)
 
     async def _mirror_volume(self, src, fol, rec, canon, fsym, fol_equity) -> float:
         sa, fa = self.accounts[src], self.accounts[fol]
@@ -225,10 +264,18 @@ class MirrorMixin:
             try:
                 fa, live = await self._live_copies(fol, rec)
                 pos = {p.ticket: p for p in await fa.call("positions")} if live else {}
-                for x in live:
-                    if self.settings["dry_run"]:
-                        continue
-                    await fa.call("close", x, pos[x].volume * frac if x in pos else None)
+                held = [(x, pos[x].volume) for x in live if x in pos]
+                if held and not self.settings["dry_run"]:
+                    step = (await fa.call("spec", pos[held[0][0]].symbol)).volume_step
+                    left = floor_step(sum(v for _, v in held) * frac + 1e-9, step)
+                    if not left:        # e.g. half of one contract - round to the nearest whole one
+                        left = step if sum(v for _, v in held) * frac >= step / 2 else 0
+                    for x, v in reversed(held):        # newest copies first
+                        if left <= 0:
+                            break
+                        q = min(v, left)
+                        await fa.call("close", x, None if q >= v else q)
+                        left = round(left - q, 8)
                 self.note("ok" if live else "info", fol, f"closed {frac:.0%}" if live else "copy already closed")
             except Exception as e:
                 self.note("error", fol, f"partial close failed: {e}")
@@ -243,9 +290,11 @@ class MirrorMixin:
         for fol in followers:
             try:
                 fa, live = await self._live_copies(fol, rec)
+                off = rec.get("off", {}).get(fol, 0.0)
                 for x in live:
                     if not self.settings["dry_run"]:
-                        await fa.call("modify", x, sl=sl if sl != rec["sl"] else None, tp=tp if tp != rec["tp"] else None)
+                        await fa.call("modify", x, sl=self._plus(sl, off) if sl != rec["sl"] else None,
+                                      tp=self._plus(tp, off) if tp != rec["tp"] else None)
                 self.note("ok" if live else "info", fol, "SL/TP updated" if live else "copy already closed")
             except Exception as e:
                 self.note("error", fol, f"modify failed: {e}")

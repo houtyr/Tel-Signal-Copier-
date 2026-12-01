@@ -1,13 +1,14 @@
 # Signal Copier — Telegram → prop accounts dashboard
 
 A local app that reads trade signals from your Telegram channels and copies them to several prop
-accounts at once (MT5, TradeLocker, or simulated Paper accounts). You run it from a dashboard in your browser.
+accounts at once (MT5, TradeLocker, Tradovate and ProjectX futures, or simulated Paper accounts). You run it from a dashboard in your browser.
 
 ## Start it (Windows)
 1. Install Python 3.11+ (tick "Add to PATH").
 2. Double-click **start.bat**. The first run installs the requirements, then opens http://127.0.0.1:8765.
    (Or run: `pip install -r requirements.txt` then `python app.py`.)
-3. Keep that window open while you want copying to run. The dashboard only works on this computer.
+3. Keep that window open while you want copying to run. The dashboard only works on this computer, unless you
+   set it up online: see **DEPLOY_WINDOWS_VPS.md** (password login + HTTPS).
 
 ## First-time setup in the dashboard
 1. **Accounts → Add account → Paper** to try everything with no risk.
@@ -34,6 +35,33 @@ accounts at once (MT5, TradeLocker, or simulated Paper accounts). You run it fro
   account's *MT5 terminal path* to its own `terminal64.exe`. Log in to each terminal once and turn on **Algo Trading**.
 - **Channel routing:** under Accounts → Channels, tick the channels an account should copy. Leave them all
   unticked to copy every monitored channel.
+
+## Futures accounts (Tradovate / NinjaTrader, ProjectX / TopstepX)
+- **Tradovate** (also Apex, Tradeify and other NinjaTrader prop accounts on Tradovate): your username, password,
+  and an API key (CID + secret) from Tradovate → Settings → API Access. This needs the Tradovate API add-on and a
+  market-data subscription that allows API use. **Check that your prop firm allows API access.**
+- **ProjectX** (TopstepX and other ProjectX firms): your username and an API key. TopstepX: Settings → API, which
+  needs the ProjectX API subscription.
+- One app account = one futures account. If one login holds several accounts, add each one separately, using the
+  same login, and put its name or ID in **Account**.
+- Sizes are whole contracts. Under *Symbol mapping*, map signal symbols to a contract root, e.g. `XAUUSD = MGC`,
+  `NAS100 = MNQ`. The front month is picked automatically.
+- A futures account holds one net position per contract. The copier gives each TP leg its own stop and target
+  order, so TP splits, breakeven and trailing work as on the other platforms. It won't open a trade in the
+  opposite direction on a contract that's already open, because the two would cancel out.
+- **Channel prices are spot prices** (gold futures trade a few dollars above spot). Set **Prices from** to an
+  account that quotes the channel's symbol (e.g. your TradeLocker account for XAUUSD). Entries, SL and TP are then
+  shifted by the price difference. Copying between a spot account and a futures account adjusts SL/TP the same way.
+- **Futures → futures copying** works like any copy link: pick the leader as the source. When the leader adds
+  contracts, the followers add too.
+- Test on a demo / evaluation account first.
+
+## Multipliers
+- **Accounts tab → Risk ×** scales the Telegram trades on that account (0.5 = half size, 2 = double).
+- **Copy trading tab → the box on each follower** sets its size versus the leader. With *Lot multiplier* or
+  *Scaled to account size* it's a multiplier; with *Fixed lots* it's the size. A number typed on *Same exposure*
+  switches that link to *Lot multiplier*.
+- Changes apply from the next trade, with no reconnect.
 
 ## Account-to-account copying (mirroring)
 Copy trades from one account to others in any direction: MT5 → MT5, MT5 → TradeLocker, TradeLocker → MT5,
@@ -112,7 +140,8 @@ corrections, unusual wording), a low-cost AI model can read them instead. Set it
 | `telegram_manager.py` | Telegram login and channel listener |
 | `signal_parser.py` | How messages are read. Edit this for unusual formats. `test_parser.py` checks it |
 | `risk.py` | Lot sizing and prop limits |
-| `brokers/` | MT5, TradeLocker and Paper connectors |
+| `brokers/` | MT5, TradeLocker, Tradovate, ProjectX and Paper connectors (`futures_base.py`: shared futures leg handling) |
+| `auth.py` | Dashboard password login, for running it online |
 | `static/` | The dashboard (HTML/CSS/JS) |
 | `settings.json`, `copier.db`, `state.json` | Created on first run: your settings (including passwords), history, open-trade links |
 

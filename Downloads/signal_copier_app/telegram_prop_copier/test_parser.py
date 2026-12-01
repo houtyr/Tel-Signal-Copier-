@@ -10,6 +10,8 @@ CASES = [
     ("🔥 GOLD SELL NOW 2,351.5 🔥\nSL: 2361.5\nTP: 2341.5\nTP: 2331.5", Signal("XAUUSD", "sell", "market", 2351.5, None, 2361.5, [2341.5, 2331.5])),
     ("EUR/USD BUY LIMIT 1.0850\nStop Loss 1.0820\nTake Profit 1.0910", Signal("EURUSD", "buy", "limit", 1.085, None, 1.082, [1.091])),
     ("US30 sell 39250-39280 sl 39350 tp 39100 tp 39000", Signal("US30", "sell", "market", 39250.0, (39250, 39280), 39350, [39100, 39000], [39250, 39280])),
+    # "@" on a TP line is the TP, not the entry
+    ("XAUUSD BUY 4170\nTP1. @ 4174\nTP2. @ 4178\nSL @ 4160", Signal("XAUUSD", "buy", "market", 4170, None, 4160, [4174, 4178])),
     # ---- management (single action)
     ("Move SL to BE", [C("breakeven")]),
     ("Go break even on this one", [C("breakeven")]),
